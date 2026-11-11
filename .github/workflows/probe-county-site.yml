@@ -11,22 +11,15 @@ jobs:
       - name: Probe
         run: |
           UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"
-          hdr() { echo "=== HEAD $1"; curl -sSIL -A "$UA" -m 30 "$1" | grep -iE '^(HTTP|location|last-modified|content-length|content-type)' || echo "FAILED"; }
-          body() { echo "=== BODY $1"; curl -sSL -A "$UA" -m 40 "$1" -o /tmp/p.html -w 'final=%{url_effective} code=%{http_code} size=%{size_download}\n' || { echo FAILED; return; }
-            sed -e 's/<script[^>]*>.*<\/script>//g' /tmp/p.html | grep -oiE 'href="[^"]+"' | sort -u | head -150
-            echo "--- text"; sed -e 's/<[^>]*>/ /g' /tmp/p.html | tr -s ' \t' ' ' | grep -iE 'new (web)?site|vanguard|transition|migrat|download|export|sales|launch|moved|coming' | head -40; }
-          # Current data files: did the exports resume?
+          hdr() { echo "=== HEAD $1"; curl -sSIL -A "$UA" -m 30 "$1" | grep -iE '^(HTTP|location|last-modified|content-length)' || echo "FAILED"; }
+          txt() { echo "=== TEXT $1"; curl -sSL -A "$UA" -m 40 "$1" -o /tmp/p.html -w 'final=%{url_effective} code=%{http_code} size=%{size_download}\n' || { echo FAILED; return; }
+            grep -oiE '<title>[^<]*' /tmp/p.html | head -2
+            grep -oiE 'href="[^"]+"' /tmp/p.html | grep -iE "$2" | sort -u | head -40
+            perl -0pe 's/<script.*?<\/script>//gs; s/<style.*?<\/style>//gs; s/<[^>]+>/ /g; s/\s+/ /g' /tmp/p.html | fold -w 400 | grep -iE "$3" | head -12; }
           for u in res/sales/juris/AK/2026.csv res/inven/juris/AK.csv res/inven/POLKCOUNTY.csv res/sales/polk/2026.csv; do hdr "https://web.assess.co.polk.ia.us/info/web/exports/$u"; done
-          body https://www.assess.co.polk.ia.us/
-          body https://web.assess.co.polk.ia.us/
-          body "https://web.assess.co.polk.ia.us/cgi-bin/web/tt/infoqry.cgi?tt=downloads%2Fres"
-          body https://web.assess.co.polk.ia.us/info/web/realtalk/2026/
-          body https://polkcountyassessor.org/
-          body https://www.polkcountyassessor.org/
-          body https://www.polkcountyiowa.gov/county-assessor/
-          body https://www.polkcountyiowa.gov/county-assessor/assessor-news/
-          body "https://www.polkcountyiowa.gov/board-of-supervisors/board-of-supervisors-news-and-press-releases/polk-county-assessor-s-website-will-have-continued-property-search-functionality-during-website-transition/"
-          body https://polk.iowaassessors.com/
-          body https://polkia.iowaassessors.com/
-          body http://www.assessor.polkcountyiowa.gov/
-          echo "=== DNS"; for h in polkcountyassessor.org www.polkcountyassessor.org assess.polkcountyiowa.gov assessor.polkcountyiowa.gov www.assessor.polkcountyiowa.gov polk.iowaassessors.com polkia.iowaassessors.com; do echo "$h -> $(dig +short $h | tr '\n' ' ')"; done
+          hdr https://web.assess.co.polk.ia.us/info/web/realtalk/2026/RealTalk_Aug.pdf
+          for h in https://assessor.polkcountyiowa.gov/ http://assessor.polkcountyiowa.gov/ https://www.assess.co.polk.ia.us/; do txt $h 'sale|export|download|data|search|vanguard' 'sale|download|export|vanguard|new|migrat|welcome'; done
+          txt "https://www.polkcountyiowa.gov/board-of-supervisors/board-of-supervisors-news-and-press-releases/polk-county-assessor-s-website-will-have-continued-property-search-functionality-during-website-transition/" 'assess' 'vanguard|july|new website|launch|202[56]'
+          txt https://www.polkcountyiowa.gov/county-assessor/ 'assess|vanguard|search' 'new|website|vanguard|search|sales'
+          txt https://www.polkcountyiowa.gov/county-assessor/assessor-news/ 'assessor-news/' 'website|vanguard|new|202[56]'
+          echo "=== DNS"; for h in assessor.polkcountyiowa.gov property.polkcountyiowa.gov polk.vanguardappraisals.com polkia.vanguardappraisals.com; do echo "$h -> $(dig +short $h | tr '\n' ' ')"; done
