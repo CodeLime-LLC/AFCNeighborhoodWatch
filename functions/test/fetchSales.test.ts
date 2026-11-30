@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { readFileSync } from "fs";
 import { join } from "path";
 import {
@@ -7,6 +7,8 @@ import {
   toSaleRecords,
   dedup,
   getYearsToFetch,
+  fetchExport,
+  SourceRetiredError,
 } from "../src/fetchSales";
 
 const sampleCsv = readFileSync(
@@ -130,5 +132,66 @@ describe("getYearsToFetch", () => {
     // If we're in January and looking back 2 months, we need prior year
     const years = getYearsToFetch(13); // 13 months always spans a year
     expect(years.length).toBe(2);
+  });
+});
+
+describe("fetchExport", () => {
+  const url = "https://web.assess.co.polk.ia.us/info/web/exports/res/inven/juris/AK.csv";
+  afterEach(() => vi.restoreAllMocks());
+
+  it("never follows a redirect, and reports it as a retired export", async () => {
+    // Seen Nov 30, 2026: every old export URL 302s to the county page.
+    const spy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(null, {
+        status: 302,
+        headers: { location: "https://www.polkcountyiowa.gov/county-assessor/" },
+      })
+    );
+    const err = await fetchExport(url).catch((e) => e);
+    expect(spy.mock.calls[0][1]).toMatchObject({ redirect: "manual" });
+    expect(err).toBeInstanceOf(SourceRetiredError);
+    expect(err.location).toBe("https://www.polkcountyiowa.gov/county-assessor/");
+    expect(err.message).toContain("polkcountyiowa.gov/county-assessor");
+  });
+
+  it("treats a web page served in place of the CSV as retired", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("<!DOCTYPE html><html><title>County Assessor</title></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      })
+    );
+    await expect(fetchExport(url)).rejects.toBeInstanceOf(SourceRetiredError);
+  });
+
+  it("catches HTML even when the content-type claims otherwise", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("\n<html><body>moved</body></html>", { status: 200 })
+    );
+    await expect(fetchExport(url)).rejects.toBeInstanceOf(SourceRetiredError);
+  });
+
+  it("keeps a server error a plain, transient failure", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("oops", { status: 503 })
+    );
+    const err = await fetchExport(url).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(SourceRetiredError);
+  });
+
+  it("returns a real CSV with its Last-Modified", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("book_th1,pg_th1\n20648,1\n", {
+        status: 200,
+        headers: {
+          "content-type": "text/csv",
+          "last-modified": "Sat, 06 Sep 2026 12:22:00 GMT",
+        },
+      })
+    );
+    const res = await fetchExport(url);
+    expect(res.text).toContain("20648");
+    expect(res.lastModified?.toISOString()).toBe("2026-09-06T12:22:00.000Z");
   });
 });

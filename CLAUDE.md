@@ -97,3 +97,25 @@ The stale notice used to pair the inventory's newest transfer with the *sales* f
 Last-Modified ("last refreshed Aug 18" beside a Sep 3 sale). Fixed: the inventory's
 Last-Modified is now stored as `config/church.sourceInventoryLastModified` and the notice
 reports the newest refresh across both (`sourceStatusFrom` in `email.ts`).
+
+## The exports are gone — new assessor site (2026-11-30)
+The county moved to a vendor site, **polk.iowaassessors.com** (Vanguard Appraisals), launched
+around **Tue Nov 24, 2026**. Every old URL on `web.assess.co.polk.ia.us` — the whole
+`/info/web/exports/` tree included — now **302-redirects** to
+`https://www.polkcountyiowa.gov/county-assessor/`. This is a shutdown, not a stall. The new site sits
+behind Cloudflare bot protection (403 to scripted requests) and publishes no bulk export. Don't
+scrape around that: get a data feed from the assessor's office (web help: 515-286-3014,
+polkweb@assess.co.polk.ia.us; and the Oct 6 thread with Randy Ripperger).
+
+`fetchExport` (`fetchSales.ts`) fetches with `redirect: "manual"`. A 3xx, or an HTML page served in
+place of a CSV, throws **`SourceRetiredError`**. Before this, `fetch` followed the redirect to a 200
+and passed the county's web page to the CSV parser. The pipeline then:
+- logs `console.error`, and writes `fetchLogs` with `status: "error"` and `sourceRetired: <detail>`
+- stores the detail on `config/church.sourceRetired`. A transient failure never clears it; only a
+  run that fetches successfully resets it to null
+- makes the weekly email carry a red "county's data is no longer available" notice and the
+  subject "county data unavailable", even with zero movers. The technical detail stays in the
+  logs, not in the church's inbox
+
+When a new source is wired in, point `fetchSales.ts` / `fetchTransfers.ts` at it. The first
+successful run clears `sourceRetired`.
