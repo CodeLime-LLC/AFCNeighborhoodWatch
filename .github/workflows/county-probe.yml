@@ -6,42 +6,19 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: Probe Polk County assessor exports and site
+      - name: Probe new assessor site
         run: |
-          B=https://web.assess.co.polk.ia.us/info/web/exports
-          for u in \
-            https://www.assess.co.polk.ia.us/ \
-            https://web.assess.co.polk.ia.us/ \
-            $B/ \
-            $B/res/sales/juris/AK/2026.csv \
-            $B/res/inven/juris/AK.csv \
-            $B/res/inven/juris/DM.csv \
-            $B/res/inven/polk/POLKCOUNTY.csv \
-            $B/res/sales/polk/2026.csv ; do
-            echo "=== $u"
-            curl -sSIL -m 60 "$u" | grep -iE '^(HTTP|last-modified|content-length|location)' || echo FAILED
+          UA="Mozilla/5.0"
+          for u in https://polk.iowaassessors.com/ https://polk.iowaassessors.com/robots.txt https://polk.iowaassessors.com/sitemap.xml https://www.polkcountyiowa.gov/county-assessor/assessor-news/ ; do
+            echo "=== $u"; curl -sSIL -A "$UA" -m 60 "$u" | grep -iE '^(HTTP|location|content-type)' || echo FAILED
           done
-          echo "=== homepage title/links"
-          curl -sL -m 60 https://www.assess.co.polk.ia.us/ | grep -ioE '<title>[^<]*|href="[^"]*(export|download|data|new)[^"]*"' | sort -u | head -40
-          echo "=== exports index (newest dates)"
-          curl -sL -m 60 $B/ | head -60
-          for J in AK DM; do
-            echo "=== $J inventory newest transfers"
-            curl -sL -m 120 $B/res/inven/juris/$J.csv -o $J.csv
-            python3 - "$J.csv" <<'PY'
-          import csv,sys,datetime
-          r=csv.DictReader(open(sys.argv[1],encoding='latin-1'))
-          best=[];bk=0
-          for row in r:
-              d=row.get('transfer_th1','')
-              for f in ('%Y-%m-%d','%m/%d/%Y','%Y/%m/%d'):
-                  try: best.append(datetime.datetime.strptime(d.strip()[:10],f).date());break
-                  except: pass
-              try: bk=max(bk,int(row.get('book_th1') or 0))
-              except: pass
-          best.sort()
-          print('rows',len(best),'newest',best[-5:] if best else None,'max book',bk)
-          PY
+          echo "=== new site links"
+          curl -sL -A "$UA" -m 60 https://polk.iowaassessors.com/ | grep -ioE '<title>[^<]*|href="[^"]*"' | sort -u | head -80
+          echo "=== robots"; curl -sL -A "$UA" -m 60 https://polk.iowaassessors.com/robots.txt | head -30
+          echo "=== county assessor page links (data/sales/export/download)"
+          curl -sL -A "$UA" -m 60 https://www.polkcountyiowa.gov/county-assessor/ | grep -ioE 'href="[^"]*"' | grep -iE 'export|download|data|sales|csv|iowaassessors|realtalk|gis' | sort -u | head -40
+          echo "=== assessor news"
+          curl -sL -A "$UA" -m 60 https://www.polkcountyiowa.gov/county-assessor/assessor-news/ | sed 's/<[^>]*>/ /g' | tr -s ' \n' | grep -iE 'website|export|data|sales|vanguard|launch' | head -30
+          for p in sales search/sales salesSearch.php search.php downloads data; do
+            echo "=== /$p"; curl -sSIL -A "$UA" -m 30 "https://polk.iowaassessors.com/$p" | grep -iE '^(HTTP|location|content-type)' || echo FAILED
           done
-          echo "=== AK 2026 sales tail"
-          curl -sL -m 120 $B/res/sales/juris/AK/2026.csv | tail -3 | cut -c1-300
