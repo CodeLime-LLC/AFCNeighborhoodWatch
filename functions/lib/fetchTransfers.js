@@ -64,18 +64,8 @@ function isOwnerOccupied(row) {
  * Fetch the jurisdiction's property inventory. This is the assessor's other
  * public export and it keeps moving when the sales export stalls.
  */
-async function fetchInventoryCsv(jurisdictionCode) {
-    const url = `${INVENTORY_BASE_URL}/${jurisdictionCode}.csv`;
-    const response = await fetch(url);
-    if (!response.ok) {
-        throw new Error(`Failed to fetch inventory CSV: ${response.status} from ${url}`);
-    }
-    const header = response.headers.get("last-modified");
-    const lastModified = header ? new Date(header) : null;
-    return {
-        text: await response.text(),
-        lastModified: lastModified && !isNaN(lastModified.getTime()) ? lastModified : null,
-    };
+function fetchInventoryCsv(jurisdictionCode) {
+    return (0, fetchSales_1.fetchExport)(`${INVENTORY_BASE_URL}/${jurisdictionCode}.csv`);
 }
 /**
  * Parse the inventory down to recent owner-occupied residential transfers.
