@@ -9,6 +9,7 @@ import {
   toSaleRecords,
   getYearsToFetch,
   maxSaleDate,
+  SourceRetiredError,
 } from "./fetchSales";
 import {
   fetchInventoryCsv,
@@ -51,6 +52,7 @@ async function readSourceStatus(): Promise<SourceStatus> {
     inventoryMaxTransferDate: date("sourceMaxTransferDate"),
     salesLastModified: date("sourceLastModified"),
     inventoryLastModified: date("sourceInventoryLastModified"),
+    retired: (data.sourceRetired as string | null | undefined) ?? null,
   });
 }
 
@@ -116,6 +118,17 @@ async function runPipeline(
   let allRows: ReturnType<typeof parseCsv> = [];
   let yearsFetched = 0;
   let sourceLastModified: Date | null = null;
+  // Exports the county has taken down. Kept apart from transient failures:
+  // a retired export will never come back on its own, so it must be loud.
+  const retired: SourceRetiredError[] = [];
+  const noteRetired = (error: unknown): boolean => {
+    if (!(error instanceof SourceRetiredError)) return false;
+    console.error(error.message);
+    retired.push(error);
+    return true;
+  };
+  const retiredSummary = () =>
+    retired.length > 0 ? retired.map((e) => e.message).join("; ") : null;
   for (const year of years) {
     try {
       console.log(`Fetching CSV for year ${year}...`);
@@ -128,22 +141,30 @@ async function runPipeline(
         sourceLastModified = lastModified;
       }
     } catch (error) {
-      console.warn(`Failed to fetch CSV for year ${year}:`, error);
+      if (!noteRetired(error)) {
+        console.warn(`Failed to fetch CSV for year ${year}:`, error);
+      }
     }
   }
 
   // A source outage must never be recorded as a successful, empty run — that
   // is indistinguishable from "no new sales" and is how a stalled feed hides.
   if (yearsFetched === 0) {
+    const retiredNote = retiredSummary();
     await db.doc("config/church").update({
       lastFetchDate: admin.firestore.FieldValue.serverTimestamp(),
       lastFetchStatus: "error",
       lastFetchCount: 0,
+      // Only ever SET here: a transient outage proves nothing either way, so
+      // it must not clear a retirement an earlier run already detected.
+      ...(retiredNote ? { sourceRetired: retiredNote } : {}),
     });
     await db.collection("fetchLogs").add({
       timestamp: admin.firestore.FieldValue.serverTimestamp(),
       trigger,
       status: "error",
+      error: retiredNote ?? "Could not fetch any sales export",
+      sourceRetired: retiredNote,
       totalRecords: 0,
       armsLengthRecords: 0,
       newRecordsAdded: 0,
@@ -151,7 +172,9 @@ async function runPipeline(
     });
     throw new HttpsError(
       "unavailable",
-      "Could not fetch any data from the Polk County Assessor."
+      retiredNote
+        ? `The Polk County Assessor has taken down its sales export. ${retiredNote}`
+        : "Could not fetch any data from the Polk County Assessor."
     );
   }
 
@@ -183,7 +206,9 @@ async function runPipeline(
         `${transfers.length} recent owner-occupied residential transfers`
     );
   } catch (error) {
-    console.warn("Inventory export unavailable:", error);
+    if (!noteRetired(error)) {
+      console.warn("Inventory export unavailable:", error);
+    }
   }
 
   // 4c. Freshness of BOTH exports, so a stalled sales file is distinguishable
@@ -201,6 +226,7 @@ async function runPipeline(
     sourceInventoryLastModified: sourceInventoryLastModified
       ? admin.firestore.Timestamp.fromDate(sourceInventoryLastModified)
       : null,
+    sourceRetired: retiredSummary(),
   };
   console.log(
     `Freshness: sales export newest sale ` +
@@ -277,6 +303,7 @@ async function runPipeline(
       timestamp: admin.firestore.FieldValue.serverTimestamp(),
       trigger,
       status: "success",
+      sourceRetired: retiredSummary(),
       totalRecords: allRows.length,
       armsLengthRecords: filtered.length,
       newRecordsAdded: 0,
@@ -355,6 +382,7 @@ async function runPipeline(
     timestamp: admin.firestore.FieldValue.serverTimestamp(),
     trigger,
     status: "success",
+    sourceRetired: retiredSummary(),
     totalRecords: allRows.length,
     armsLengthRecords: filtered.length,
     newRecordsAdded: newRecords.length,

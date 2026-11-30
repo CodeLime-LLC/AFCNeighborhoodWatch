@@ -26,6 +26,11 @@ export interface SourceStatus {
   /** Newest Last-Modified across the export files the server reported. */
   lastUpdated: Date | null;
   stale: boolean;
+  /**
+   * Set when the county has taken an export down outright (it now redirects
+   * or serves a web page). Unlike a stall this never recovers on its own.
+   */
+  retired?: string | null;
 }
 
 /**
@@ -65,6 +70,7 @@ export function sourceStatusFrom(
     inventoryMaxTransferDate: Date | null;
     salesLastModified: Date | null;
     inventoryLastModified: Date | null;
+    retired?: string | null;
   },
   now: Date = new Date()
 ): SourceStatus {
@@ -78,7 +84,9 @@ export function sourceStatusFrom(
       exports.salesLastModified,
       exports.inventoryLastModified
     ),
-    stale: isSourceStale(newestSaleDate, now),
+    // A retired export is stale by definition, whatever dates are on file.
+    stale: Boolean(exports.retired) || isSourceStale(newestSaleDate, now),
+    ...(exports.retired ? { retired: exports.retired } : {}),
   };
 }
 
@@ -125,7 +133,25 @@ function daysAgo(d: Date): number {
   return Math.floor((Date.now() - d.getTime()) / 86_400_000);
 }
 
+/**
+ * Written for the church, not for us: the technical detail is in fetchLogs.
+ * An empty report under this notice must not read as a quiet week.
+ */
+const RETIRED_HEADLINE = "Action needed — the county's data is no longer available.";
+const RETIRED_BODY =
+  "Polk County has taken down the public data files this report is built " +
+  "from. No new movers can be found until a replacement data source is set " +
+  "up, so an empty report does not mean nobody moved. Movers already " +
+  "reported are unaffected.";
+
 function staleNoticeHtml(source: SourceStatus | null): string {
+  if (source?.retired) {
+    return `
+      <div style="background:#fee2e2;border-left:4px solid #dc2626;padding:12px 16px;margin:16px 0;color:#7f1d1d;font-size:14px">
+        <strong>${RETIRED_HEADLINE}</strong><br />
+        ${RETIRED_BODY}
+      </div>`;
+  }
   if (!source?.stale) return "";
   const newest = source.newestSaleDate
     ? `The most recent sale on file is <strong>${formatSaleDate(
@@ -147,6 +173,9 @@ function staleNoticeHtml(source: SourceStatus | null): string {
 }
 
 function staleNoticeText(source: SourceStatus | null): string {
+  if (source?.retired) {
+    return `! ${RETIRED_HEADLINE.toUpperCase()}\n${RETIRED_BODY}\n\n`;
+  }
   if (!source?.stale) return "";
   const newest = source.newestSaleDate
     ? `The most recent sale on file is ${formatSaleDate(
@@ -195,7 +224,9 @@ export function buildReportHtml(
     )
     .join("");
 
-  const empty = ctx.source?.stale
+  const empty = ctx.source?.retired
+    ? `<p style="color:#888">No new movers can be found until the county's data is available again.</p>`
+    : ctx.source?.stale
     ? `<p style="color:#888">No new movers to report while the county's records are stalled.</p>`
     : `<p style="color:#888">No new movers found since the last report.</p>`;
 
@@ -247,6 +278,8 @@ export function buildReportText(
       text += `  ${titleCase(s.address)}, ${titleCase(s.city)} ${s.zip}\n`;
       text += `  ${s.distanceMiles.toFixed(1)} mi  |  ${formatSaleDate(s.saleDate)}\n\n`;
     }
+  } else if (ctx.source?.retired) {
+    text += "No new movers can be found until the county's data is available again.\n";
   } else if (ctx.source?.stale) {
     text += "No new movers to report while the county's records are stalled.\n";
   } else {
@@ -263,6 +296,9 @@ export function buildReportSubject(
   ctx: ReportContext
 ): string {
   const today = formatCentral(new Date());
+  if (sales.length === 0 && ctx.source?.retired) {
+    return `New Movers Report — county data unavailable (${today})`;
+  }
   if (sales.length === 0 && ctx.source?.stale) {
     return `New Movers Report — county data delayed (${today})`;
   }

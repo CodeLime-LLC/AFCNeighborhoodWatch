@@ -1,5 +1,5 @@
 import { parse } from "csv-parse/sync";
-import { CsvFetchResult, parseSaleDate } from "./fetchSales";
+import { CsvFetchResult, fetchExport, parseSaleDate } from "./fetchSales";
 import { SaleRecord, TransferRow } from "./types";
 
 const INVENTORY_BASE_URL =
@@ -71,25 +71,10 @@ export function isOwnerOccupied(row: Record<string, string>): boolean {
  * Fetch the jurisdiction's property inventory. This is the assessor's other
  * public export and it keeps moving when the sales export stalls.
  */
-export async function fetchInventoryCsv(
+export function fetchInventoryCsv(
   jurisdictionCode: string
 ): Promise<CsvFetchResult> {
-  const url = `${INVENTORY_BASE_URL}/${jurisdictionCode}.csv`;
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(
-      `Failed to fetch inventory CSV: ${response.status} from ${url}`
-    );
-  }
-
-  const header = response.headers.get("last-modified");
-  const lastModified = header ? new Date(header) : null;
-
-  return {
-    text: await response.text(),
-    lastModified:
-      lastModified && !isNaN(lastModified.getTime()) ? lastModified : null,
-  };
+  return fetchExport(`${INVENTORY_BASE_URL}/${jurisdictionCode}.csv`);
 }
 
 /**

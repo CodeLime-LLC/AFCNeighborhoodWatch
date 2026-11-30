@@ -201,3 +201,46 @@ describe("sourceStatusFrom", () => {
     expect(status).toEqual({ newestSaleDate: null, lastUpdated: null, stale: true });
   });
 });
+
+describe("retired county export", () => {
+  const retiredCtx = ctx({
+    source: {
+      newestSaleDate: new Date(Date.UTC(2026, 8, 3)),
+      lastUpdated: null,
+      stale: true,
+      retired: "County export retired: .../AK.csv now redirects to https://www.polkcountyiowa.gov/county-assessor/",
+    },
+  });
+
+  it("says plainly that the data is gone, not merely delayed", () => {
+    const html = buildReportHtml([], retiredCtx);
+    const text = buildReportText([], retiredCtx);
+    for (const body of [html, text.toLowerCase()]) {
+      expect(body.toLowerCase()).toContain("no longer available");
+      expect(body).toContain("does not mean nobody moved");
+      expect(body.toLowerCase()).not.toContain("look stalled");
+    }
+    // The technical detail belongs in fetchLogs, not the church's inbox.
+    expect(html).not.toContain("redirects to");
+    expect(text).not.toContain("redirects to");
+  });
+
+  it("gets its own subject line", () => {
+    expect(buildReportSubject([], retiredCtx)).toContain("county data unavailable");
+  });
+
+  it("is stale whatever dates are on file", () => {
+    const status = sourceStatusFrom(
+      {
+        salesMaxSaleDate: null,
+        inventoryMaxTransferDate: new Date(),
+        salesLastModified: null,
+        inventoryLastModified: null,
+        retired: "gone",
+      },
+      new Date()
+    );
+    expect(status.stale).toBe(true);
+    expect(status.retired).toBe("gone");
+  });
+});
