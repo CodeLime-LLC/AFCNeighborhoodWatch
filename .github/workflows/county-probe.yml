@@ -1,0 +1,47 @@
+name: county-probe
+on:
+  push:
+    branches: [claude/practical-dirac-70m1ne]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe Polk County assessor exports and site
+        run: |
+          B=https://web.assess.co.polk.ia.us/info/web/exports
+          for u in \
+            https://www.assess.co.polk.ia.us/ \
+            https://web.assess.co.polk.ia.us/ \
+            $B/ \
+            $B/res/sales/juris/AK/2026.csv \
+            $B/res/inven/juris/AK.csv \
+            $B/res/inven/juris/DM.csv \
+            $B/res/inven/polk/POLKCOUNTY.csv \
+            $B/res/sales/polk/2026.csv ; do
+            echo "=== $u"
+            curl -sSIL -m 60 "$u" | grep -iE '^(HTTP|last-modified|content-length|location)' || echo FAILED
+          done
+          echo "=== homepage title/links"
+          curl -sL -m 60 https://www.assess.co.polk.ia.us/ | grep -ioE '<title>[^<]*|href="[^"]*(export|download|data|new)[^"]*"' | sort -u | head -40
+          echo "=== exports index (newest dates)"
+          curl -sL -m 60 $B/ | head -60
+          for J in AK DM; do
+            echo "=== $J inventory newest transfers"
+            curl -sL -m 120 $B/res/inven/juris/$J.csv -o $J.csv
+            python3 - "$J.csv" <<'PY'
+          import csv,sys,datetime
+          r=csv.DictReader(open(sys.argv[1],encoding='latin-1'))
+          best=[];bk=0
+          for row in r:
+              d=row.get('transfer_th1','')
+              for f in ('%Y-%m-%d','%m/%d/%Y','%Y/%m/%d'):
+                  try: best.append(datetime.datetime.strptime(d.strip()[:10],f).date());break
+                  except: pass
+              try: bk=max(bk,int(row.get('book_th1') or 0))
+              except: pass
+          best.sort()
+          print('rows',len(best),'newest',best[-5:] if best else None,'max book',bk)
+          PY
+          done
+          echo "=== AK 2026 sales tail"
+          curl -sL -m 120 $B/res/sales/juris/AK/2026.csv | tail -3 | cut -c1-300
