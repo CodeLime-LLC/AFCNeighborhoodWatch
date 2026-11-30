@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.STALE_AFTER_DAYS = void 0;
 exports.isSourceStale = isSourceStale;
+exports.sourceStatusFrom = sourceStatusFrom;
 exports.buildReportHtml = buildReportHtml;
 exports.buildReportText = buildReportText;
 exports.buildReportSubject = buildReportSubject;
@@ -53,6 +54,29 @@ function isSourceStale(newestSaleDate, now = new Date()) {
         return true;
     return (Math.floor((now.getTime() - newestSaleDate.getTime()) / 86_400_000) >
         exports.STALE_AFTER_DAYS);
+}
+function newest(...dates) {
+    let best = null;
+    for (const d of dates)
+        if (d && (!best || d > best))
+            best = d;
+    return best;
+}
+/**
+ * Freshness across BOTH county exports. The newest date and the refresh time
+ * must describe the same picture: pairing the inventory's newest transfer
+ * with the stalled sales file's Last-Modified told readers the county last
+ * refreshed weeks before a sale it had plainly already published.
+ */
+function sourceStatusFrom(exports, now = new Date()) {
+    const newestSaleDate = newest(exports.salesMaxSaleDate, exports.inventoryMaxTransferDate);
+    return {
+        newestSaleDate,
+        lastUpdated: newest(exports.salesLastModified, exports.inventoryLastModified),
+        // A retired export is stale by definition, whatever dates are on file.
+        stale: Boolean(exports.retired) || isSourceStale(newestSaleDate, now),
+        ...(exports.retired ? { retired: exports.retired } : {}),
+    };
 }
 function titleCase(str) {
     return str
@@ -83,7 +107,23 @@ function formatCentral(d) {
 function daysAgo(d) {
     return Math.floor((Date.now() - d.getTime()) / 86_400_000);
 }
+/**
+ * Written for the church, not for us: the technical detail is in fetchLogs.
+ * An empty report under this notice must not read as a quiet week.
+ */
+const RETIRED_HEADLINE = "Action needed — the county's data is no longer available.";
+const RETIRED_BODY = "Polk County has taken down the public data files this report is built " +
+    "from. No new movers can be found until a replacement data source is set " +
+    "up, so an empty report does not mean nobody moved. Movers already " +
+    "reported are unaffected.";
 function staleNoticeHtml(source) {
+    if (source?.retired) {
+        return `
+      <div style="background:#fee2e2;border-left:4px solid #dc2626;padding:12px 16px;margin:16px 0;color:#7f1d1d;font-size:14px">
+        <strong>${RETIRED_HEADLINE}</strong><br />
+        ${RETIRED_BODY}
+      </div>`;
+    }
     if (!source?.stale)
         return "";
     const newest = source.newestSaleDate
@@ -101,6 +141,9 @@ function staleNoticeHtml(source) {
       </div>`;
 }
 function staleNoticeText(source) {
+    if (source?.retired) {
+        return `! ${RETIRED_HEADLINE.toUpperCase()}\n${RETIRED_BODY}\n\n`;
+    }
     if (!source?.stale)
         return "";
     const newest = source.newestSaleDate
@@ -136,9 +179,11 @@ function buildReportHtml(sales, ctx) {
         <td style="padding:8px;border-bottom:1px solid #eee">${formatSaleDate(s.saleDate)}</td>
       </tr>`)
         .join("");
-    const empty = ctx.source?.stale
-        ? `<p style="color:#888">No new movers to report while the county's records are stalled.</p>`
-        : `<p style="color:#888">No new movers found since the last report.</p>`;
+    const empty = ctx.source?.retired
+        ? `<p style="color:#888">No new movers can be found until the county's data is available again.</p>`
+        : ctx.source?.stale
+            ? `<p style="color:#888">No new movers to report while the county's records are stalled.</p>`
+            : `<p style="color:#888">No new movers found since the last report.</p>`;
     return `
     <div style="font-family:Arial,sans-serif;max-width:700px;margin:0 auto">
       <h2 style="color:#1e40af">AFC Neighborhood Watch Report</h2>
@@ -179,6 +224,9 @@ function buildReportText(sales, ctx) {
             text += `  ${s.distanceMiles.toFixed(1)} mi  |  ${formatSaleDate(s.saleDate)}\n\n`;
         }
     }
+    else if (ctx.source?.retired) {
+        text += "No new movers can be found until the county's data is available again.\n";
+    }
     else if (ctx.source?.stale) {
         text += "No new movers to report while the county's records are stalled.\n";
     }
@@ -191,6 +239,9 @@ function buildReportText(sales, ctx) {
 /** A stalled feed is news in its own right, so it gets its own subject line. */
 function buildReportSubject(sales, ctx) {
     const today = formatCentral(new Date());
+    if (sales.length === 0 && ctx.source?.retired) {
+        return `New Movers Report — county data unavailable (${today})`;
+    }
     if (sales.length === 0 && ctx.source?.stale) {
         return `New Movers Report — county data delayed (${today})`;
     }

@@ -53,20 +53,15 @@ const CHURCH_LON = -93.6295;
 async function readSourceStatus() {
     const snap = await db.doc("config/church").get();
     const data = snap.data() ?? {};
-    const salesMax = data.sourceMaxSaleDate?.toDate() ??
+    const date = (field) => data[field]?.toDate() ??
         null;
-    const transferMax = data.sourceMaxTransferDate?.toDate() ??
-        null;
-    const newestSaleDate = salesMax && transferMax
-        ? new Date(Math.max(salesMax.getTime(), transferMax.getTime()))
-        : salesMax ?? transferMax;
-    const lastUpdated = data.sourceLastModified?.toDate() ??
-        null;
-    return {
-        newestSaleDate,
-        lastUpdated,
-        stale: (0, email_1.isSourceStale)(newestSaleDate),
-    };
+    return (0, email_1.sourceStatusFrom)({
+        salesMaxSaleDate: date("sourceMaxSaleDate"),
+        inventoryMaxTransferDate: date("sourceMaxTransferDate"),
+        salesLastModified: date("sourceLastModified"),
+        inventoryLastModified: date("sourceInventoryLastModified"),
+        retired: data.sourceRetired ?? null,
+    });
 }
 /**
  * Movers first ingested in (watermark, runAt]. Bounding both ends means a
@@ -118,6 +113,17 @@ async function runPipeline(trigger) {
     let allRows = [];
     let yearsFetched = 0;
     let sourceLastModified = null;
+    // Exports the county has taken down. Kept apart from transient failures:
+    // a retired export will never come back on its own, so it must be loud.
+    const retired = [];
+    const noteRetired = (error) => {
+        if (!(error instanceof fetchSales_1.SourceRetiredError))
+            return false;
+        console.error(error.message);
+        retired.push(error);
+        return true;
+    };
+    const retiredSummary = () => retired.length > 0 ? retired.map((e) => e.message).join("; ") : null;
     for (const year of years) {
         try {
             console.log(`Fetching CSV for year ${year}...`);
@@ -131,27 +137,37 @@ async function runPipeline(trigger) {
             }
         }
         catch (error) {
-            console.warn(`Failed to fetch CSV for year ${year}:`, error);
+            if (!noteRetired(error)) {
+                console.warn(`Failed to fetch CSV for year ${year}:`, error);
+            }
         }
     }
     // A source outage must never be recorded as a successful, empty run — that
     // is indistinguishable from "no new sales" and is how a stalled feed hides.
     if (yearsFetched === 0) {
+        const retiredNote = retiredSummary();
         await db.doc("config/church").update({
             lastFetchDate: admin.firestore.FieldValue.serverTimestamp(),
             lastFetchStatus: "error",
             lastFetchCount: 0,
+            // Only ever SET here: a transient outage proves nothing either way, so
+            // it must not clear a retirement an earlier run already detected.
+            ...(retiredNote ? { sourceRetired: retiredNote } : {}),
         });
         await db.collection("fetchLogs").add({
             timestamp: admin.firestore.FieldValue.serverTimestamp(),
             trigger,
             status: "error",
+            error: retiredNote ?? "Could not fetch any sales export",
+            sourceRetired: retiredNote,
             totalRecords: 0,
             armsLengthRecords: 0,
             newRecordsAdded: 0,
             geocodeFailures: 0,
         });
-        throw new https_1.HttpsError("unavailable", "Could not fetch any data from the Polk County Assessor.");
+        throw new https_1.HttpsError("unavailable", retiredNote
+            ? `The Polk County Assessor has taken down its sales export. ${retiredNote}`
+            : "Could not fetch any data from the Polk County Assessor.");
     }
     // How fresh the sales export is, independent of what survives our filters.
     const sourceMaxSaleDate = (0, fetchSales_1.maxSaleDate)(allRows);
@@ -164,16 +180,20 @@ async function runPipeline(trigger) {
     //     made a broken feed look like a month with no sales at all.
     let inventoryRecords = [];
     let sourceMaxTransferDate = null;
+    let sourceInventoryLastModified = null;
     try {
         const inventory = await (0, fetchTransfers_1.fetchInventoryCsv)(config.jurisdictionCode);
         const { rows: transfers, newestTransfer } = (0, fetchTransfers_1.parseTransfers)(inventory.text, cutoffDate);
         sourceMaxTransferDate = newestTransfer;
+        sourceInventoryLastModified = inventory.lastModified;
         inventoryRecords = (0, fetchTransfers_1.toSaleRecordsFromTransfers)(transfers, years[0], "ANKENY");
         console.log(`Inventory: newest transfer ${newestTransfer?.toISOString().slice(0, 10) ?? "none"}, ` +
             `${transfers.length} recent owner-occupied residential transfers`);
     }
     catch (error) {
-        console.warn("Inventory export unavailable:", error);
+        if (!noteRetired(error)) {
+            console.warn("Inventory export unavailable:", error);
+        }
     }
     // 4c. Freshness of BOTH exports, so a stalled sales file is distinguishable
     //     from a genuinely quiet stretch.
@@ -187,12 +207,17 @@ async function runPipeline(trigger) {
         sourceLastModified: sourceLastModified
             ? admin.firestore.Timestamp.fromDate(sourceLastModified)
             : null,
+        sourceInventoryLastModified: sourceInventoryLastModified
+            ? admin.firestore.Timestamp.fromDate(sourceInventoryLastModified)
+            : null,
+        sourceRetired: retiredSummary(),
     };
     console.log(`Freshness: sales export newest sale ` +
         `${sourceMaxSaleDate?.toISOString().slice(0, 10) ?? "none"} ` +
         `(file modified ${sourceLastModified?.toISOString() ?? "unknown"}); ` +
         `inventory newest transfer ` +
-        `${sourceMaxTransferDate?.toISOString().slice(0, 10) ?? "none"}`);
+        `${sourceMaxTransferDate?.toISOString().slice(0, 10) ?? "none"} ` +
+        `(file modified ${sourceInventoryLastModified?.toISOString() ?? "unknown"})`);
     // 4d. One deed can appear in both exports. The sales export wins: it carries
     //     price and the arm's-length grading the inventory has no field for.
     const merged = new Map();
@@ -256,6 +281,7 @@ async function runPipeline(trigger) {
             timestamp: admin.firestore.FieldValue.serverTimestamp(),
             trigger,
             status: "success",
+            sourceRetired: retiredSummary(),
             totalRecords: allRows.length,
             armsLengthRecords: filtered.length,
             newRecordsAdded: 0,
@@ -322,6 +348,7 @@ async function runPipeline(trigger) {
         timestamp: admin.firestore.FieldValue.serverTimestamp(),
         trigger,
         status: "success",
+        sourceRetired: retiredSummary(),
         totalRecords: allRows.length,
         armsLengthRecords: filtered.length,
         newRecordsAdded: newRecords.length,

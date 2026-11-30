@@ -1,5 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.SourceRetiredError = void 0;
+exports.fetchExport = fetchExport;
 exports.fetchCsv = fetchCsv;
 exports.parseCsv = parseCsv;
 exports.filterByDateAndQuality = filterByDateAndQuality;
@@ -11,20 +13,55 @@ exports.parseSaleDate = parseSaleDate;
 const sync_1 = require("csv-parse/sync");
 const BASE_URL = "https://web.assess.co.polk.ia.us/info/web/exports/res/sales/juris";
 /**
- * Fetch CSV data from Polk County Assessor for a given jurisdiction and year.
+ * The county took an export down rather than letting it fail. In Nov 2026 the
+ * assessor moved to a new vendor site and every old export URL began
+ * redirecting to the county's assessor page, which `fetch` would otherwise
+ * follow to a 200 and hand our CSV parser a web page.
  */
-async function fetchCsv(jurisdictionCode, year) {
-    const url = `${BASE_URL}/${jurisdictionCode}/${year}.csv`;
-    const response = await fetch(url);
+class SourceRetiredError extends Error {
+    url;
+    location;
+    constructor(url, 
+    /** Where the county now sends the request, when it says. */
+    location) {
+        super(location
+            ? `County export retired: ${url} now redirects to ${location}`
+            : `County export retired: ${url} now serves a web page, not a CSV`);
+        this.url = url;
+        this.location = location;
+        this.name = "SourceRetiredError";
+    }
+}
+exports.SourceRetiredError = SourceRetiredError;
+/**
+ * Fetch one county export. Redirects are never followed: the exports are
+ * static files, so a redirect means the file is gone, not moved.
+ */
+async function fetchExport(url) {
+    const response = await fetch(url, { redirect: "manual" });
+    if (response.status >= 300 && response.status < 400) {
+        throw new SourceRetiredError(url, response.headers.get("location"));
+    }
     if (!response.ok) {
-        throw new Error(`Failed to fetch CSV: ${response.status} from ${url}`);
+        throw new Error(`Failed to fetch export: ${response.status} from ${url}`);
+    }
+    const text = await response.text();
+    const contentType = response.headers.get("content-type") ?? "";
+    if (/text\/html/i.test(contentType) || /^\s*<(!doctype|html)/i.test(text)) {
+        throw new SourceRetiredError(url, null);
     }
     const header = response.headers.get("last-modified");
     const lastModified = header ? new Date(header) : null;
     return {
-        text: await response.text(),
+        text,
         lastModified: lastModified && !isNaN(lastModified.getTime()) ? lastModified : null,
     };
+}
+/**
+ * Fetch CSV data from Polk County Assessor for a given jurisdiction and year.
+ */
+function fetchCsv(jurisdictionCode, year) {
+    return fetchExport(`${BASE_URL}/${jurisdictionCode}/${year}.csv`);
 }
 /**
  * Parse CSV text into raw sale row objects.
