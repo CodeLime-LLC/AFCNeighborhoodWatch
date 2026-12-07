@@ -14,7 +14,7 @@ function exportToCsv(sales: SaleRecord[]) {
     s.zip,
     s.buyer,
     s.saleDate.toISOString().split('T')[0],
-    s.price.toString(),
+    s.price > 0 ? s.price.toString() : "",
     s.distanceMiles?.toFixed(1) ?? '',
     s.residenceType,
   ])
@@ -76,7 +76,7 @@ export default function ResultsTable({ sales, loading }: ResultsTableProps) {
                 </td>
                 <td className="px-4 py-2">{titleCase(sale.buyer)}</td>
                 <td className="px-4 py-2">{formatDate(sale.saleDate)}</td>
-                <td className="px-4 py-2 text-right">{formatCurrency(sale.price)}</td>
+                <td className="px-4 py-2 text-right">{sale.price > 0 ? formatCurrency(sale.price) : "—"}</td>
                 <td className="px-4 py-2 text-right">
                   {sale.distanceMiles != null ? formatDistance(sale.distanceMiles) : '—'}
                 </td>
