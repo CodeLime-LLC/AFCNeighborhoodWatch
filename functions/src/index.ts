@@ -2,20 +2,8 @@ import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { defineSecret } from "firebase-functions/params";
 import * as admin from "firebase-admin";
-import {
-  fetchCsv,
-  parseCsv,
-  filterByDateAndQuality,
-  toSaleRecords,
-  getYearsToFetch,
-  maxSaleDate,
-  SourceRetiredError,
-} from "./fetchSales";
-import {
-  fetchInventoryCsv,
-  parseTransfers,
-  toSaleRecordsFromTransfers,
-} from "./fetchTransfers";
+import { SourceRetiredError } from "./fetchSales";
+import { buildGisRecords, fetchGisSnapshot } from "./fetchGisDeeds";
 import { geocodeAddress, batchGeocode, haversineDistanceMiles } from "./geocode";
 import {
   buildReportHtml,
@@ -27,7 +15,7 @@ import {
   ReportSale,
   SourceStatus,
 } from "./email";
-import { ChurchConfig, ProcessResult, SaleRecord } from "./types";
+import { ChurchConfig, ProcessResult } from "./types";
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -108,48 +96,34 @@ async function runPipeline(
   }
   const config = configSnap.data() as ChurchConfig;
 
-  // 2. Determine date range and years to fetch
+  // 2. Determine date range
   const cutoffDate = new Date();
   cutoffDate.setMonth(cutoffDate.getMonth() - config.timeframeMonths);
-  const years = getYearsToFetch(config.timeframeMonths);
-  console.log(`Fetching years: ${years.join(", ")}, cutoff: ${cutoffDate.toISOString()}`);
+  const fetchYear = new Date().getFullYear();
+  console.log(`Fetching deeds since ${cutoffDate.toISOString()}`);
 
-  // 3. Fetch and parse CSVs
-  let allRows: ReturnType<typeof parseCsv> = [];
-  let yearsFetched = 0;
-  let sourceLastModified: Date | null = null;
-  // Exports the county has taken down. Kept apart from transient failures:
-  // a retired export will never come back on its own, so it must be loud.
+  // A retired source never comes back on its own, so it is kept apart from
+  // transient failures and surfaced loudly (see SourceRetiredError).
   const retired: SourceRetiredError[] = [];
-  const noteRetired = (error: unknown): boolean => {
-    if (!(error instanceof SourceRetiredError)) return false;
-    console.error(error.message);
-    retired.push(error);
-    return true;
-  };
   const retiredSummary = () =>
     retired.length > 0 ? retired.map((e) => e.message).join("; ") : null;
-  for (const year of years) {
-    try {
-      console.log(`Fetching CSV for year ${year}...`);
-      const { text, lastModified } = await fetchCsv(config.jurisdictionCode, year);
-      const rows = parseCsv(text);
-      console.log(`Year ${year}: ${rows.length} rows parsed`);
-      allRows = allRows.concat(rows);
-      yearsFetched++;
-      if (lastModified && (!sourceLastModified || lastModified > sourceLastModified)) {
-        sourceLastModified = lastModified;
-      }
-    } catch (error) {
-      if (!noteRetired(error)) {
-        console.warn(`Failed to fetch CSV for year ${year}:`, error);
-      }
-    }
-  }
 
-  // A source outage must never be recorded as a successful, empty run — that
-  // is indistinguishable from "no new sales" and is how a stalled feed hides.
-  if (yearsFetched === 0) {
+  // 3. Recorded deeds from the Auditor's public GIS. The assessor's CSV
+  //    exports this pipeline was built on were taken down in Nov 2026 when the
+  //    assessor moved to a vendor site; the Auditor's parcel service kept
+  //    publishing every deed within days.
+  let snapshot: Awaited<ReturnType<typeof fetchGisSnapshot>>;
+  try {
+    snapshot = await fetchGisSnapshot(cutoffDate, { lat: CHURCH_LAT, lon: CHURCH_LON });
+  } catch (error) {
+    if (error instanceof SourceRetiredError) {
+      console.error(error.message);
+      retired.push(error);
+    } else {
+      console.error("County GIS unavailable:", error);
+    }
+    // A source outage must never be recorded as a successful, empty run —
+    // that is indistinguishable from "no new sales" and is how a stall hides.
     const retiredNote = retiredSummary();
     await db.doc("config/church").update({
       lastFetchDate: admin.firestore.FieldValue.serverTimestamp(),
@@ -163,7 +137,7 @@ async function runPipeline(
       timestamp: admin.firestore.FieldValue.serverTimestamp(),
       trigger,
       status: "error",
-      error: retiredNote ?? "Could not fetch any sales export",
+      error: retiredNote ?? String(error),
       sourceRetired: retiredNote,
       totalRecords: 0,
       armsLengthRecords: 0,
@@ -173,76 +147,35 @@ async function runPipeline(
     throw new HttpsError(
       "unavailable",
       retiredNote
-        ? `The Polk County Assessor has taken down its sales export. ${retiredNote}`
-        : "Could not fetch any data from the Polk County Assessor."
+        ? `The county has taken down its deed data. ${retiredNote}`
+        : "Could not fetch deed data from the Polk County GIS."
     );
   }
 
-  // How fresh the sales export is, independent of what survives our filters.
-  const sourceMaxSaleDate = maxSaleDate(allRows);
+  // 4. Judge each in-radius deed: residential, a household on title, and an
+  //    owner who receives mail at the property.
+  const { records, counts: gisCounts } = buildGisRecords(
+    snapshot,
+    { lat: CHURCH_LAT, lon: CHURCH_LON },
+    fetchYear
+  );
+  console.log("County GIS deeds:", gisCounts);
 
-  // 4. Filter by date and quality
-  const filtered = filterByDateAndQuality(allRows, cutoffDate);
-  const salesRecords = toSaleRecords(filtered, years[0]);
-  console.log(`Filtered to ${filtered.length} arm's-length sales, ${salesRecords.length} records`);
-
-  // 4b. Fall back to the inventory export. The sales export stalled through
-  //     August 2026 while this one stayed current, and reading only the former
-  //     made a broken feed look like a month with no sales at all.
-  let inventoryRecords: SaleRecord[] = [];
-  let sourceMaxTransferDate: Date | null = null;
-  let sourceInventoryLastModified: Date | null = null;
-  try {
-    const inventory = await fetchInventoryCsv(config.jurisdictionCode);
-    const { rows: transfers, newestTransfer } = parseTransfers(
-      inventory.text,
-      cutoffDate
-    );
-    sourceMaxTransferDate = newestTransfer;
-    sourceInventoryLastModified = inventory.lastModified;
-    inventoryRecords = toSaleRecordsFromTransfers(transfers, years[0], "ANKENY");
-    console.log(
-      `Inventory: newest transfer ${newestTransfer?.toISOString().slice(0, 10) ?? "none"}, ` +
-        `${transfers.length} recent owner-occupied residential transfers`
-    );
-  } catch (error) {
-    if (!noteRetired(error)) {
-      console.warn("Inventory export unavailable:", error);
-    }
-  }
-
-  // 4c. Freshness of BOTH exports, so a stalled sales file is distinguishable
-  //     from a genuinely quiet stretch.
+  // Freshness, so a stalled feed is distinguishable from a quiet stretch.
+  // The fields for the retired CSV exports are cleared, not left stale.
+  const sourceMaxTransferDate = snapshot.newestDeed;
   const sourceFields = {
-    sourceMaxSaleDate: sourceMaxSaleDate
-      ? admin.firestore.Timestamp.fromDate(sourceMaxSaleDate)
-      : null,
+    sourceMaxSaleDate: null,
     sourceMaxTransferDate: sourceMaxTransferDate
       ? admin.firestore.Timestamp.fromDate(sourceMaxTransferDate)
       : null,
-    sourceLastModified: sourceLastModified
-      ? admin.firestore.Timestamp.fromDate(sourceLastModified)
-      : null,
-    sourceInventoryLastModified: sourceInventoryLastModified
-      ? admin.firestore.Timestamp.fromDate(sourceInventoryLastModified)
-      : null,
+    sourceLastModified: null,
+    sourceInventoryLastModified: null,
     sourceRetired: retiredSummary(),
   };
   console.log(
-    `Freshness: sales export newest sale ` +
-      `${sourceMaxSaleDate?.toISOString().slice(0, 10) ?? "none"} ` +
-      `(file modified ${sourceLastModified?.toISOString() ?? "unknown"}); ` +
-      `inventory newest transfer ` +
-      `${sourceMaxTransferDate?.toISOString().slice(0, 10) ?? "none"} ` +
-      `(file modified ${sourceInventoryLastModified?.toISOString() ?? "unknown"})`
+    `Freshness: newest county deed ${sourceMaxTransferDate?.toISOString() ?? "none"}`
   );
-
-  // 4d. One deed can appear in both exports. The sales export wins: it carries
-  //     price and the arm's-length grading the inventory has no field for.
-  const merged = new Map<string, SaleRecord>();
-  for (const r of inventoryRecords) merged.set(r.sourceKey, r);
-  for (const r of salesRecords) merged.set(r.sourceKey, r);
-  const records = [...merged.values()];
 
   // 5. Dedup against existing records
   const existingSnap = await db
@@ -304,8 +237,8 @@ async function runPipeline(
       trigger,
       status: "success",
       sourceRetired: retiredSummary(),
-      totalRecords: allRows.length,
-      armsLengthRecords: filtered.length,
+      totalRecords: gisCounts.deeds,
+      armsLengthRecords: records.length,
       newRecordsAdded: 0,
       geocodeFailures: 0,
     });
@@ -313,15 +246,20 @@ async function runPipeline(
   }
 
   // 6. Batch geocode new records
-  const addressesToGeocode = newRecords.map((r, i) => ({
-    id: String(i),
-    address: `${r.address}, ${r.city}, IA ${r.zip}`,
-  }));
+  // GIS deeds arrive with the parcel's own coordinates; only others need it.
+  const addressesToGeocode = newRecords
+    .map((r, i) => ({ r, i }))
+    .filter(({ r }) => r.lat === null)
+    .map(({ r, i }) => ({
+      id: String(i),
+      address: `${r.address}, ${r.city}, IA ${r.zip}`,
+    }));
 
   const geocodeResults = await batchGeocode(addressesToGeocode);
   let errors = 0;
 
   for (let i = 0; i < newRecords.length; i++) {
+    if (newRecords[i].lat !== null) continue;
     const result = geocodeResults.get(String(i));
     if (result) {
       newRecords[i].lat = result.lat;
@@ -383,8 +321,8 @@ async function runPipeline(
     trigger,
     status: "success",
     sourceRetired: retiredSummary(),
-    totalRecords: allRows.length,
-    armsLengthRecords: filtered.length,
+    totalRecords: gisCounts.deeds,
+    armsLengthRecords: records.length,
     newRecordsAdded: newRecords.length,
     geocodeFailures: errors,
   });

@@ -119,3 +119,32 @@ and passed the county's web page to the CSV parser. The pipeline then:
 
 When a new source is wired in, point `fetchSales.ts` / `fetchTransfers.ts` at it. The first
 successful run clears `sourceRetired`.
+
+## The source is now the Auditor's GIS (2026-12-07)
+With the CSV exports gone, `runPipeline` reads recorded deeds from the **Polk County Auditor's
+public parcel service** (`fetchGisDeeds.ts`):
+`https://gis4.polkcountyiowa.gov/server/rest/services/Public/Polk_County_Parcels`. It is not
+behind bot protection, and the county's GIS page invites scripted use. Cloud sessions need the
+host on the network allowlist; the personal **AFCNeighborhoodWatch** environment has it.
+
+Layers used: MapServer `2` Parcel (LastDeededDate/Book/Page), `3` Situs Address, `4` Value
+(`ClassDescription`), `5` Owners Mail (`OwnerType` Deed / Mail To / Trustee), and FeatureServer `1`
+Cadastral Parcels, queried with `returnCentroid=true` for coordinates (so no geocoding). Don't use
+MapServer `0` Parcel Point: it covers fewer than 1 in 10 deeded parcels. `All_Polk_Point` is the
+old assessor join and is **blank** since the vendor switch.
+
+Filters, standing in for the old exports' arm's-length grading:
+- within **5 mi** of the church (the app's radius slider max). The report filters down from there.
+- tax class `Residential` or `Ag Dwelling`. Apartments (`Residential (MR R3+)`) and exempt are out.
+- every Deed name a person (`looksLikeEntity`), and no Trustee rows
+- a Mail To line equal to the situs line after stripping punctuation and spaces ("BEL-AIRE" =
+  "BEL AIRE"). That's ~89% of household deeds even within two weeks of recording. Mismatches are
+  mostly landlords, builders and spec homes.
+
+No price, no seller, and no finer property type: the public service has only the tax class. The
+condo layer is keyed on each complex's master parcel, not units. `sourceKey` stays `book-page`, so
+deeds the old exports delivered (≤ book 20648) are recognized and never re-sent. Deed dates are
+recording instants; `centralDay` turns them into the midnight-UTC calendar day the app uses.
+
+Backlog dry run, Sep 3 → Dec 3, 2026: 4,365 deeds countywide → 375 movers within 5 mi, **235
+within 3 mi**, about 80 a month, the old exports' pace.

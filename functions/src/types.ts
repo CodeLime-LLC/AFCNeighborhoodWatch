@@ -46,7 +46,7 @@ export interface SaleRecord {
   fetchYear: number;
   sourceKey: string;
   /** Which assessor export this record came from. */
-  source: "sales" | "inventory";
+  source: "sales" | "inventory" | "gis";
 }
 
 /** A recent owner-occupied transfer lifted from the inventory export. */
